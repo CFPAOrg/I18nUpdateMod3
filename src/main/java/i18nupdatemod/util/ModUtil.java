@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +25,9 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarInputStream;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
 
 public class ModUtil {
     private static final Gson GSON = new Gson();
@@ -57,7 +61,7 @@ public class ModUtil {
 
         for (Path entry : entries) {
             try {
-                scanArchive(entry, Collections.emptyList(), result);
+                scanArchive(entry, result);
             } catch (Exception e) {
                 Log.warning("Failed to read mod %s: %s", entry, e);
             }
@@ -78,51 +82,75 @@ public class ModUtil {
         Log.info(mods.toString());
     }
 
-    private static void scanArchive(Path source, List<String> nestedJars,
-                                    List<ModTranslation> output) throws IOException {
-        try (InputStream input = Files.newInputStream(source)) {
-            scanArchive(input, source, nestedJars, output);
+    private static void scanArchive(Path source, List<ModTranslation> output) throws IOException {
+        ParsedMod parsed = new ParsedMod(source, Collections.emptyList());
+        try (ZipFile zip = new ZipFile(source.toFile(), StandardCharsets.UTF_8)) {
+            EntryReader reader = entry -> {
+                try (InputStream input = zip.getInputStream(entry)) {
+                    return readCurrentEntry(input);
+                }
+            };
+            for (Enumeration<? extends ZipEntry> entries = zip.entries(); entries.hasMoreElements(); ) {
+                scanEntry(parsed, entries.nextElement(), reader);
+            }
+        } catch (ZipException | IllegalArgumentException e) {
+            // A bad central directory or undecodable name can still have readable local headers.
+            Log.warning("Failed to read ZIP directory of %s, trying stream: %s", source, e);
+            try (InputStream input = Files.newInputStream(source)) {
+                scanArchive(input, source, Collections.emptyList(), output);
+            }
+            return;
+        }
+        finishArchive(parsed, output);
+    }
+
+    static void scanArchive(InputStream input, Path source, List<String> nestedJars,
+                            List<ModTranslation> output) throws IOException {
+        ParsedMod parsed = new ParsedMod(source, nestedJars);
+        try (JarInputStream jar = new JarInputStream(input)) {
+            EntryReader reader = entry -> readCurrentEntry(jar);
+            JarEntry entry;
+            while ((entry = jar.getNextJarEntry()) != null) {
+                scanEntry(parsed, entry, reader);
+            }
+        }
+        finishArchive(parsed, output);
+    }
+
+    private interface EntryReader {
+        byte[] read(ZipEntry entry) throws IOException;
+    }
+
+    private static void scanEntry(ParsedMod parsed, ZipEntry entry, EntryReader reader) throws IOException {
+        String path = safeArchivePath(entry.getName());
+        if (path == null) {
+            return;
+        }
+        collectNamespace(parsed.namespaces, path);
+        if (entry.isDirectory()) {
+            return;
+        }
+        if (metadataKind(path) != null) {
+            boolean rootMetadata = path.indexOf('/') < 0;
+            if (parsed.metadataPath == null
+                    || (rootMetadata && parsed.metadataPath.indexOf('/') >= 0)) {
+                parsed.metadataPath = path;
+                parsed.metadataBytes = reader.read(entry);
+            }
+        } else if (path.toLowerCase().endsWith(".jar")) {
+            List<String> chain = new ArrayList<>(parsed.nestedJars);
+            chain.add(path);
+            parsed.nestedArchives.add(new NestedArchive(reader.read(entry), chain, path));
         }
     }
 
-    private static void scanArchive(InputStream input, Path source, List<String> nestedJars,
-                                    List<ModTranslation> output) throws IOException {
-        ParsedMod parsed = new ParsedMod(source, nestedJars);
-        List<NestedArchive> nestedArchives = new ArrayList<>();
-        try (JarInputStream jar = new JarInputStream(input)) {
-            JarEntry entry;
-            while ((entry = jar.getNextJarEntry()) != null) {
-                String path = safeArchivePath(entry.getName());
-                if (path == null) {
-                    continue;
-                }
-                collectNamespace(parsed.namespaces, path);
-
-                String metadataKind = metadataKind(path);
-                boolean nestedArchive = !entry.isDirectory()
-                        && path.toLowerCase().endsWith(".jar");
-                if (metadataKind != null && !entry.isDirectory()) {
-                    boolean rootMetadata = path.indexOf('/') < 0;
-                    if (parsed.metadataPath == null
-                            || (rootMetadata && parsed.metadataPath.indexOf('/') >= 0)) {
-                        parsed.metadataPath = path;
-                        parsed.metadataBytes = readCurrentEntry(jar);
-                    }
-                } else if (nestedArchive) {
-                    byte[] bytes = readCurrentEntry(jar);
-                    List<String> chain = new ArrayList<>(nestedJars);
-                    chain.add(path);
-                    nestedArchives.add(new NestedArchive(bytes, chain, path));
-                }
-            }
-        }
-
+    private static void finishArchive(ParsedMod parsed, List<ModTranslation> output) {
         addTranslations(parsed, output);
-        for (NestedArchive nestedArchive : nestedArchives) {
+        for (NestedArchive nestedArchive : parsed.nestedArchives) {
             try (InputStream nestedInput = new ByteArrayInputStream(nestedArchive.bytes)) {
-                scanArchive(nestedInput, source, nestedArchive.chain, output);
+                scanArchive(nestedInput, parsed.source, nestedArchive.chain, output);
             } catch (Exception e) {
-                Log.warning("Failed to parse nested jar %s inside %s: %s", nestedArchive.name, source, e);
+                Log.warning("Failed to parse nested jar %s inside %s: %s", nestedArchive.name, parsed.source, e);
             }
         }
     }
@@ -428,6 +456,7 @@ public class ModUtil {
         final Path source;
         final List<String> nestedJars;
         final Set<String> namespaces = new LinkedHashSet<>();
+        final List<NestedArchive> nestedArchives = new ArrayList<>();
         String metadataPath;
         byte[] metadataBytes;
 
